@@ -1,5 +1,30 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  BookOpen,
+  Camera,
+  CameraOff,
+  Eraser,
+} from "lucide-react";
 import { createHandTracker } from "../vision/handTracker";
+import {
+  createGestureStabilizer,
+  createLandmarkSmoother,
+  distance,
+  isFist,
+  isLeftLShape,
+  isOpenHand,
+  isPinching,
+  isPointing,
+  isRightInvertedLShape,
+  screenPoint,
+} from "../vision/gestureDetector";
+import { getSpell } from "../constants/spells";
+import SpellSelector from "./SpellSelector";
 import starImageSrc from "../assets/star.png";
 
 /* =========================================================
@@ -23,88 +48,41 @@ const heartAssets = Object.values(
 );
 
 /* =========================================================
-   SPELLS
+   STABILITY
 ========================================================= */
 
-const spells = [
-  {
-    id: "bloom",
-    icon: "🌸",
-    name: "Bloom",
-  },
-  {
-    id: "star",
-    icon: "⭐",
-    name: "Starfall",
-  },
-  {
-    id: "heart",
-    icon: "💗",
-    name: "Heart",
-  },
-  {
-    id: "thunder",
-    icon: "⚡",
-    name: "Thunder",
-  },
-  {
-    id: "invisible",
-    icon: "🫥",
-    name: "Invisible",
-  },
-];
+const SMOOTHING_ALPHA = 0.5;
+const GESTURE_ACTIVATE_FRAMES = 4;
+const GESTURE_RELEASE_FRAMES = 2;
 
-/* =========================================================
-   GESTURE HELPERS
-========================================================= */
+function getCameraErrorMessage(error) {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    return "Camera access requires HTTPS or localhost.";
+  }
 
-function isFingerUp(hand, tip, pip) {
-  if (!hand?.[tip] || !hand?.[pip]) return false;
-
-  return hand[tip].y < hand[pip].y;
-}
-
-function isPointing(hand) {
-  return (
-    isFingerUp(hand, 8, 6) &&
-    !isFingerUp(hand, 12, 10) &&
-    !isFingerUp(hand, 16, 14) &&
-    !isFingerUp(hand, 20, 18)
-  );
-}
-
-function isOpenHand(hand) {
-  return (
-    isFingerUp(hand, 8, 6) &&
-    isFingerUp(hand, 12, 10) &&
-    isFingerUp(hand, 16, 14) &&
-    isFingerUp(hand, 20, 18)
-  );
-}
-
-function isFist(hand) {
-  return (
-    !isFingerUp(hand, 8, 6) &&
-    !isFingerUp(hand, 12, 10) &&
-    !isFingerUp(hand, 16, 14) &&
-    !isFingerUp(hand, 20, 18)
-  );
-}
-
-function distance(a, b) {
-  if (!a || !b) return 0;
-
-  return Math.sqrt(
-    Math.pow(a.x - b.x, 2) +
-      Math.pow(a.y - b.y, 2)
-  );
+  switch (error?.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "Camera permission was denied. Allow camera access in your browser's site settings, then try again.";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "No camera was found. Connect a webcam and try again.";
+    case "NotReadableError":
+    case "AbortError":
+      return "The camera is busy or unavailable. Close other apps using it and try again.";
+    default:
+      return "Unable to start the magical chamber.";
+  }
 }
 
 /* =========================================================
    MAGIC CAMERA
 ========================================================= */
 
-function MagicCamera() {
+function MagicCamera({
+  initialSpell = "bloom",
+  onOpenSpellbook,
+}) {
   /* -------------------------------------------------------
      CAMERA
   ------------------------------------------------------- */
@@ -185,7 +163,57 @@ function MagicCamera() {
     useState("");
 
   const [selectedSpell, setSelectedSpell] =
-    useState("bloom");
+    useState(initialSpell);
+
+  const [cameraOn, setCameraOn] =
+    useState(true);
+
+  const [cameraAttempt, setCameraAttempt] =
+    useState(0);
+
+  /* Landmark smoothing + temporal gesture stability. */
+
+  const [smoother] = useState(() =>
+    createLandmarkSmoother({
+      alpha: SMOOTHING_ALPHA,
+    })
+  );
+
+  const [stabilizer] = useState(() =>
+    createGestureStabilizer({
+      activateFrames: GESTURE_ACTIVATE_FRAMES,
+      releaseFrames: GESTURE_RELEASE_FRAMES,
+    })
+  );
+
+  function stable(hand, name, detected) {
+    return stabilizer.check(
+      `${smoother.idOf(hand)}:${name}`,
+      detected
+    );
+  }
+
+  const isStablePointing = (hand) =>
+    stable(hand, "point", isPointing(hand));
+
+  const isStableFist = (hand) =>
+    stable(hand, "fist", isFist(hand));
+
+  const isStableOpenHand = (hand) =>
+    stable(hand, "open", isOpenHand(hand));
+
+  const isStablePinching = (hand) =>
+    stable(hand, "pinch", isPinching(hand));
+
+  const isStableLeftLShape = (hand) =>
+    stable(hand, "left-l", isLeftLShape(hand));
+
+  const isStableRightInvertedLShape = (hand) =>
+    stable(
+      hand,
+      "right-inverted-l",
+      isRightInvertedLShape(hand)
+    );
 
   const [handDetected, setHandDetected] =
     useState(false);
@@ -268,12 +296,10 @@ function MagicCamera() {
   }, []);
 
   /* =======================================================
-     CHANGE SPELL
+     RESET EFFECTS
   ======================================================= */
 
-  useEffect(() => {
-    /* Clear visual effects from the previous spell. */
-
+  const resetSpellEffects = useCallback(() => {
     flowersRef.current = [];
     starsRef.current = [];
     heartsRef.current = [];
@@ -298,6 +324,25 @@ function MagicCamera() {
     invisibleActivatedRef.current = false;
     invisiblePlateRef.current = null;
     invisiblePlateRectRef.current = null;
+
+    smoother.reset();
+    stabilizer.reset();
+
+    const canvas = canvasRef.current;
+
+    canvas
+      ?.getContext("2d")
+      ?.clearRect(0, 0, canvas.width, canvas.height);
+  }, [smoother, stabilizer]);
+
+  /* =======================================================
+     CHANGE SPELL
+  ======================================================= */
+
+  useEffect(() => {
+    /* Clear visual effects from the previous spell. */
+
+    resetSpellEffects();
 
     if (selectedSpell === "bloom") {
       updateGesture(
@@ -328,18 +373,28 @@ function MagicCamera() {
         "🤏 Pinch with both hands to activate"
       );
     }
-  }, [selectedSpell]);
+  }, [selectedSpell, resetSpellEffects]);
 
   /* =======================================================
      CAMERA SETUP
   ======================================================= */
 
   useEffect(() => {
+    if (!cameraOn) {
+      return;
+    }
+
     let mounted = true;
+
+    const video = videoRef.current;
 
     async function setup() {
       try {
         setCameraError("");
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("getUserMedia unavailable");
+        }
 
         const stream =
           await navigator.mediaDevices.getUserMedia({
@@ -365,11 +420,10 @@ function MagicCamera() {
 
         streamRef.current = stream;
 
-        if (videoRef.current) {
-          videoRef.current.srcObject =
-            stream;
+        if (video) {
+          video.srcObject = stream;
 
-          await videoRef.current.play();
+          await video.play();
         }
 
         setCameraReady(true);
@@ -382,13 +436,17 @@ function MagicCamera() {
         trackerRef.current = tracker;
         setTrackingReady(true);
       } catch (error) {
+        if (!mounted) return;
+
         console.error(
           "Camera error:",
           error
         );
 
         setCameraError(
-          "Unable to start the magical chamber."
+          streamRef.current
+            ? "Hand tracking could not load. Check your connection and try again."
+            : getCameraErrorMessage(error)
         );
       }
     }
@@ -402,15 +460,42 @@ function MagicCamera() {
         cancelAnimationFrame(
           animationRef.current
         );
+
+        animationRef.current = null;
       }
 
       if (streamRef.current) {
         streamRef.current
           .getTracks()
           .forEach((track) => track.stop());
+
+        streamRef.current = null;
       }
+
+      if (video) {
+        video.srcObject = null;
+      }
+
+      lastHandStateRef.current = false;
+      setHandDetected(false);
+      setCameraReady(false);
     };
-  }, []);
+  }, [cameraOn, cameraAttempt]);
+
+  function toggleCamera() {
+    if (cameraOn) {
+      resetSpellEffects();
+    }
+
+    setCameraError("");
+    setCameraOn((on) => !on);
+  }
+
+  function retryCamera() {
+    setCameraError("");
+    setCameraOn(true);
+    setCameraAttempt((attempt) => attempt + 1);
+  }
 
   /* =======================================================
      TRACKING LOOP
@@ -525,8 +610,11 @@ function MagicCamera() {
       canvas.height
     );
 
-    const hands =
-      result?.landmarks || [];
+    const hands = smoother.smooth(
+      result?.landmarks || []
+    );
+
+    stabilizer.nextFrame();
 
     const hasHand =
       hands.length > 0;
@@ -716,10 +804,17 @@ function MagicCamera() {
       = lightning between the fingertips.
     */
 
+    const firstPointing =
+      hands.length >= 2 &&
+      isStablePointing(hands[0]);
+
+    const secondPointing =
+      hands.length >= 2 &&
+      isStablePointing(hands[1]);
+
     if (
-      hands.length < 2 ||
-      !isPointing(hands[0]) ||
-      !isPointing(hands[1])
+      !firstPointing ||
+      !secondPointing
     ) {
       thunderPulseRef.current = 0;
       thunderPointsRef.current = null;
@@ -935,68 +1030,6 @@ function MagicCamera() {
      🫥 INVISIBLE
   ======================================================= */
 
-  function isPinching(hand) {
-    if (!hand?.[4] || !hand?.[8]) return false;
-
-    // Activation gesture: thumb and index come close together.
-    return distance(hand[4], hand[8]) < 0.075;
-  }
-
-  function getScreenPoint(hand, index) {
-    return {
-      x: (1 - hand[index].x),
-      y: hand[index].y,
-    };
-  }
-
-  function isLeftLShape(hand) {
-    if (!hand?.[4] || !hand?.[2] || !hand?.[8] || !hand?.[6]) {
-      return false;
-    }
-
-    const indexUp = isFingerUp(hand, 8, 6);
-    const middleDown = !isFingerUp(hand, 12, 10);
-    const ringDown = !isFingerUp(hand, 16, 14);
-    const pinkyDown = !isFingerUp(hand, 20, 18);
-
-    // On the left side of the mirrored camera, the thumb points inward/right.
-    const thumbPointsRight = hand[4].x < hand[2].x;
-
-    return (
-      indexUp &&
-      middleDown &&
-      ringDown &&
-      pinkyDown &&
-      thumbPointsRight
-    );
-  }
-
-  function isRightInvertedLShape(hand) {
-    if (!hand?.[4] || !hand?.[2] || !hand?.[8] || !hand?.[6]) {
-      return false;
-    }
-
-    const indexUp = isFingerUp(hand, 8, 6);
-    const middleDown = !isFingerUp(hand, 12, 10);
-    const ringDown = !isFingerUp(hand, 16, 14);
-    const pinkyDown = !isFingerUp(hand, 20, 18);
-
-    // On the right side of the mirrored camera, the thumb points inward/left.
-    const thumbPointsLeft = hand[4].x > hand[2].x;
-
-    return (
-      indexUp &&
-      middleDown &&
-      ringDown &&
-      pinkyDown &&
-      thumbPointsLeft
-    );
-  }
-
-  function hasThumbAndIndexGesture(hand) {
-    return isLeftLShape(hand) || isRightInvertedLShape(hand);
-  }
-
   function handleInvisibleSpell(hands, canvas) {
     /*
       INVISIBLE SPELL — TWO STEP GESTURE
@@ -1032,9 +1065,14 @@ function MagicCamera() {
 
     // STEP 1: both hands pinch to arm the invisible window.
     if (!invisibleActivatedRef.current) {
+      const leftPinching =
+        isStablePinching(leftHand);
+
+      const rightPinching =
+        isStablePinching(rightHand);
+
       const bothPinching =
-        isPinching(leftHand) &&
-        isPinching(rightHand);
+        leftPinching && rightPinching;
 
       invisibleRectRef.current = null;
 
@@ -1049,8 +1087,8 @@ function MagicCamera() {
     }
 
     // STEP 2: after activation, require L on left and inverted L on right.
-    const leftIsL = isLeftLShape(leftHand);
-    const rightIsInvertedL = isRightInvertedLShape(rightHand);
+    const leftIsL = isStableLeftLShape(leftHand);
+    const rightIsInvertedL = isStableRightInvertedLShape(rightHand);
 
     if (!leftIsL || !rightIsInvertedL) {
       invisibleRectRef.current = null;
@@ -1061,10 +1099,10 @@ function MagicCamera() {
       return;
     }
 
-    const leftIndex = getScreenPoint(leftHand, 8);
-    const leftThumb = getScreenPoint(leftHand, 4);
-    const rightIndex = getScreenPoint(rightHand, 8);
-    const rightThumb = getScreenPoint(rightHand, 4);
+    const leftIndex = screenPoint(leftHand[8]);
+    const leftThumb = screenPoint(leftHand[4]);
+    const rightIndex = screenPoint(rightHand[8]);
+    const rightThumb = screenPoint(rightHand[4]);
 
     // The two L shapes provide the four rectangle corners.
     const points = [
@@ -1376,7 +1414,7 @@ function MagicCamera() {
     hand,
     canvas
   ) {
-    if (isPointing(hand)) {
+    if (isStablePointing(hand)) {
       updateGesture(
         "☝️ Point to grow flowers"
       );
@@ -1415,7 +1453,7 @@ function MagicCamera() {
       return;
     }
 
-    if (isFist(hand)) {
+    if (isStableFist(hand)) {
       updateGesture(
         "✊ Magic frozen"
       );
@@ -1426,7 +1464,7 @@ function MagicCamera() {
       return;
     }
 
-    if (isOpenHand(hand)) {
+    if (isStableOpenHand(hand)) {
       updateGesture(
         "🖐️ Shatter the flowers!"
       );
@@ -1644,7 +1682,7 @@ function MagicCamera() {
     hand,
     canvas
   ) {
-    if (isPointing(hand)) {
+    if (isStablePointing(hand)) {
       updateGesture(
         "☝️ Point to place a star"
       );
@@ -1683,7 +1721,7 @@ function MagicCamera() {
       return;
     }
 
-    if (isFist(hand)) {
+    if (isStableFist(hand)) {
       updateGesture(
         "✊ Close your fist to light them"
       );
@@ -1696,7 +1734,7 @@ function MagicCamera() {
       return;
     }
 
-    if (isOpenHand(hand)) {
+    if (isStableOpenHand(hand)) {
       updateGesture(
         "🖐️ Open your hand and make a wish!"
       );
@@ -2242,7 +2280,7 @@ function MagicCamera() {
          The finished heart beats.
     */
 
-    if (isPointing(hand)) {
+    if (isStablePointing(hand)) {
       /*
         Starting a new drawing after a previous
         heart automatically clears the old heart.
@@ -2306,7 +2344,7 @@ function MagicCamera() {
       ONE heart.
     */
 
-    if (isFist(hand)) {
+    if (isStableFist(hand)) {
       updateGesture(
         "✊ Heart created!"
       );
@@ -2339,7 +2377,7 @@ function MagicCamera() {
       Only animate the already-created heart.
     */
 
-    if (isOpenHand(hand)) {
+    if (isStableOpenHand(hand)) {
       updateGesture(
         "🖐️ Make your heart beat!"
       );
@@ -2898,27 +2936,14 @@ function MagicCamera() {
      UI
   ======================================================= */
 
+  const activeSpell =
+    getSpell(selectedSpell);
+
   const instruction =
-    selectedSpell === "bloom"
-      ? "Point to grow · Fist to freeze · Open hand to shatter"
-      : selectedSpell === "star"
-      ? "Point to place a star · Fist to light them · Open hand to make a wish"
-      : selectedSpell === "heart"
-      ? "Draw a heart · Fist to create it · Open hand to make it beat"
-      : selectedSpell === "thunder"
-      ? "Point with both hands · Create lightning between them"
-      : "🤏 Pinch both hands → L + inverted L · Become invisible";
+    activeSpell.instruction;
 
   const instructionIcon =
-    selectedSpell === "bloom"
-      ? "🌸"
-      : selectedSpell === "star"
-      ? "⭐"
-      : selectedSpell === "heart"
-      ? "💗"
-      : selectedSpell === "thunder"
-      ? "⚡"
-      : "🫥";
+    activeSpell.icon;
 
   return (
     <main className="magic-chamber">
@@ -2969,35 +2994,70 @@ function MagicCamera() {
 
       {/* SPELL SELECTOR */}
 
-      <div className="floating-spell-selector">
+      <SpellSelector
+        selectedSpell={selectedSpell}
+        onSelect={setSelectedSpell}
+      />
 
-        {spells.map(
-          (spell) => (
-            <button
-              key={spell.id}
-              className={
-                selectedSpell ===
-                spell.id
-                  ? "spell-button selected"
-                  : "spell-button"
-              }
-              onClick={() =>
-                setSelectedSpell(
-                  spell.id
-                )
-              }
-              title={spell.name}
-            >
-              {spell.icon}
-            </button>
-          )
+      {/* CONTROLS */}
+
+      <div className="magic-controls">
+
+        {onOpenSpellbook && (
+          <button
+            type="button"
+            className="magic-control-button"
+            onClick={onOpenSpellbook}
+            title="Open spellbook"
+            aria-label="Open spellbook"
+          >
+            <BookOpen size={20} />
+          </button>
         )}
+
+        <button
+          type="button"
+          className={
+            cameraOn
+              ? "magic-control-button"
+              : "magic-control-button off"
+          }
+          onClick={toggleCamera}
+          title={
+            cameraOn
+              ? "Turn camera off"
+              : "Turn camera on"
+          }
+          aria-label={
+            cameraOn
+              ? "Turn camera off"
+              : "Turn camera on"
+          }
+          aria-pressed={!cameraOn}
+        >
+          {cameraOn ? (
+            <Camera size={20} />
+          ) : (
+            <CameraOff size={20} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="magic-control-button"
+          onClick={resetSpellEffects}
+          title="Clear screen"
+          aria-label="Clear screen"
+        >
+          <Eraser size={20} />
+        </button>
 
       </div>
 
       {/* LOADING */}
 
-      {!cameraReady &&
+      {cameraOn &&
+        !cameraReady &&
         !cameraError && (
           <div className="camera-message">
 
@@ -3020,12 +3080,43 @@ function MagicCamera() {
 
           <div>⚠</div>
 
-          <p>
+          <p role="alert">
             {cameraError}
           </p>
 
+          <button
+            type="button"
+            className="camera-message-button"
+            onClick={retryCamera}
+          >
+            Try again
+          </button>
+
         </div>
       )}
+
+      {/* CAMERA OFF */}
+
+      {!cameraOn &&
+        !cameraError && (
+          <div className="camera-message">
+
+            <CameraOff size={34} />
+
+            <p>
+              Camera is off
+            </p>
+
+            <button
+              type="button"
+              className="camera-message-button"
+              onClick={toggleCamera}
+            >
+              Turn camera on
+            </button>
+
+          </div>
+        )}
 
       {/* INSTRUCTION */}
 
