@@ -1,30 +1,4 @@
-const spells = [
-  {
-    id: "bloom",
-    icon: "🌸",
-    name: "Bloom",
-  },
-  {
-    id: "star",
-    icon: "⭐",
-    name: "Starfall",
-  },
-  {
-    id: "heart",
-    icon: "💗",
-    name: "Heart",
-  },
-  {
-    id: "thunder",
-    icon: "⚡",
-    name: "Thunder",
-  },
-  {
-    id: "invisible",
-    icon: "🫥",
-    name: "Invisible",
-  },
-];
+import { spells } from "../constants/spells";
 
 function SpellSelector({
   selectedSpell,
@@ -62,4 +36,3 @@ function SpellSelector({
 }
 
 export default SpellSelector;
-export { spells };
